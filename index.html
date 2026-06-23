@@ -1,0 +1,1167 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Cosmo Stretch</title>
+  <style>
+    body, html {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background-color: #111;
+      overflow: hidden;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      touch-action: none; /* Prevent default touch actions */
+      font-family: 'Courier New', Courier, monospace, sans-serif;
+    }
+    #game-container {
+      position: relative;
+    }
+    canvas {
+      display: block;
+      background-color: #333;
+      box-shadow: 0 0 20px rgba(0, 0, 0, 0.8);
+      /* Inline logic will resize this element dynamically based on screen aspect ratio, max 640x960 */
+    }
+    #rotate-device {
+      display: none;
+      position: absolute;
+      top: 0; left: 0; width: 100%; height: 100%;
+      background-color: rgba(0, 0, 0, 0.9);
+      color: white;
+      z-index: 1000;
+      justify-content: center;
+      align-items: center;
+      text-align: center;
+      font-size: 24px;
+      font-weight: bold;
+    }
+    @media screen and (orientation: landscape) and (max-height: 600px) {
+      #rotate-device {
+        display: flex;
+      }
+    }
+  </style>
+</head>
+<body>
+
+<div id="game-container">
+  <canvas id="gameCanvas" width="640" height="960"></canvas>
+  <div id="rotate-device">縦にして遊んでね<br>Please rotate your device</div>
+</div>
+
+<script>
+  // === 定数・データ ===
+  const CANVAS_WIDTH = 640;
+  const CANVAS_HEIGHT = 960;
+  const PLATE_Y = CANVAS_HEIGHT * 0.75;
+  const BALL_START_Y = CANVAS_HEIGHT * 0.25;
+
+  const CHEESES = [
+    {
+      id: 'process',
+      name: 'プロセスチーズ',
+      description: '加熱しても結合が強固で全く伸びない。数センチで「ボソッ」と切れる。',
+      color: '#F5C842',
+      maxStretch: 120,        // px単位（画面内での最大伸び量）
+      stretchResistance: 0.4, // 引っ張りへの抵抗感（0〜1、高いほど重い）
+      breakVibration: true,   // 切れる前にプルプルと震える演出
+      locked: false,
+      unlockAt: null,
+      realMaxCm: 12,          // 図鑑用：現実の最大記録
+    },
+    {
+      id: 'string',
+      name: 'さけるチーズ',
+      description: '縦の繊維ならいけるか？と期待させるが、裂けるだけで伸びない。',
+      color: '#FFF5D0',
+      maxStretch: 280,
+      stretchResistance: 0.55,
+      breakVibration: false,  // ズルっと裂けるように切れる
+      locked: true,
+      unlockAt: { cheese: 'process', minStretch: 100 }, // プロセスチーズで100px達成
+      realMaxCm: 10,
+    },
+    {
+      id: 'parmesan',
+      name: 'パルミジャーノ（粉）',
+      description: '量を増やす暴挙。水分がなさすぎて砂漠化し、サラサラと崩壊。',
+      color: '#D4A875',
+      maxStretch: 8,          // ほぼ即崩壊（ギャグ用）
+      stretchResistance: 0.1, // 軽すぎて抵抗がない
+      breakVibration: false,  // 崩れ落ちる演出
+      locked: true,
+      unlockAt: { cheese: 'string', minStretch: 200 },
+      realMaxCm: 0.05,
+    },
+    {
+      id: 'mozzarella',
+      name: 'とろけるスライスチーズ',
+      description: '満を持して解放。今までの苦労が嘘のように「びよーーーん」と伸び続ける。',
+      color: '#FFFDE7',
+      maxStretch: 999999,     // 実質無限（宇宙到達まで切れない）
+      stretchResistance: 0.7, // 重厚感があるが、伸び続ける
+      breakVibration: false,
+      locked: true,
+      unlockAt: { cheese: 'parmesan', minStretch: 1 }, // パルミジャーノを少しでも伸ばしたら解放
+      realMaxCm: '∞（宇宙へ）',
+    },
+  ];
+
+  // 高度スケール（px -> 実距離のスケーリング）
+  const altitudeScale = {
+    process: 0.1,    // 1px = 10cm
+    string: 0.1,
+    parmesan: 0.01,
+    mozzarella: 1000 // 1px = 1000km
+  };
+
+  // === ゲーム状態 ===
+  let state = {
+    phase: 'TITLE',       // 'TITLE', 'SELECT', 'STRETCH', 'UNLOCK', 'GAMEOVER'
+    selectedCheese: CHEESES[0], // デフォルト選択
+    currentStretch: 0,    // 現在の伸び量(px)
+    altitude: 0,          // 計算済み高度(m or km)
+    bestRecord: {},       // チーズ別ベスト記録
+    unlockedIds: ['process'], // アンロック済みチーズID
+    isDragging: false,
+    dragStartY: 0,
+    ballY: BALL_START_Y, // ボールの現在Y座標
+    lastTime: 0,
+    timeScale: 1.0,
+    unlockQueue: null,    // アンロック予定のチーズID
+    unlockTimer: 0,
+    encyclopediaCheese: null, // 図鑑表示中のチーズ
+    soundOn: true
+  };
+
+  // === サウンド (Web Audio API) ===
+  let audioCtx = null;
+  let stretchOsc = null;
+  let stretchGain = null;
+
+  function initAudio() {
+    if (!audioCtx) {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    }
+    if (audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+  }
+
+  function playBreakSound() {
+    if (!state.soundOn || !audioCtx) return;
+    // ブチッというノイズバースト
+    const bufferSize = audioCtx.sampleRate * 0.2; // 0.2 seconds
+    const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+        data[i] = Math.random() * 2 - 1;
+    }
+
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = buffer;
+
+    // フィルターで低音強調
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 1000;
+
+    const gain = audioCtx.createGain();
+    gain.gain.setValueAtTime(1, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.2);
+
+    noise.connect(filter);
+    filter.connect(gain);
+    gain.connect(audioCtx.destination);
+
+    noise.start();
+  }
+
+  function startStretchSound() {
+    if (!state.soundOn || !audioCtx) return;
+    if (stretchOsc) return;
+
+    stretchOsc = audioCtx.createOscillator();
+    stretchOsc.type = 'sine';
+    stretchOsc.frequency.value = 200;
+
+    stretchGain = audioCtx.createGain();
+    stretchGain.gain.value = 0; // 最初は無音
+
+    stretchOsc.connect(stretchGain);
+    stretchGain.connect(audioCtx.destination);
+    stretchOsc.start();
+  }
+
+  function updateStretchSound(ratio) {
+    if (!stretchOsc || !stretchGain) return;
+    if (!state.soundOn) {
+      stretchGain.gain.value = 0;
+      return;
+    }
+
+    // 引っ張りに応じてピッチが上がる
+    const freq = 200 + ratio * 400;
+    stretchOsc.frequency.setTargetAtTime(freq, audioCtx.currentTime, 0.1);
+
+    // 宇宙ステージ突入（大体50km以上）でフェードアウト
+    if (state.altitude > 50000) {
+      stretchGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.5);
+    } else {
+      stretchGain.gain.setTargetAtTime(0.3, audioCtx.currentTime, 0.1);
+    }
+  }
+
+  function stopStretchSound() {
+    if (stretchGain) {
+      stretchGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.1);
+    }
+    if (stretchOsc) {
+      setTimeout(() => {
+        if (stretchOsc) {
+          stretchOsc.stop();
+          stretchOsc.disconnect();
+          stretchOsc = null;
+        }
+      }, 200); // すぐ切るとプツっとなるので少し待つ
+    }
+  }
+
+  function playUnlockSound() {
+    if (!state.soundOn || !audioCtx) return;
+    // 短い上昇アルペジオ（ピロン）
+    const freqs = [440, 554.37, 659.25, 880]; // A4, C#5, E5, A5
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+
+    osc.type = 'sine';
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+
+    const now = audioCtx.currentTime;
+    osc.start(now);
+
+    freqs.forEach((freq, i) => {
+      osc.frequency.setValueAtTime(freq, now + i * 0.1);
+    });
+
+    gain.gain.setValueAtTime(0, now);
+    gain.gain.linearRampToValueAtTime(0.3, now + 0.1);
+    gain.gain.setValueAtTime(0.3, now + 0.3);
+    gain.gain.linearRampToValueAtTime(0, now + 0.5);
+
+    osc.stop(now + 0.5);
+  }
+
+  // Canvas
+  const canvas = document.getElementById('gameCanvas');
+  const ctx = canvas.getContext('2d');
+
+  // リサイズ処理
+  function resizeCanvas() {
+    // 内部解像度は固定
+    // 画面サイズに合わせて拡縮
+    const winWidth = window.innerWidth;
+    const winHeight = window.innerHeight;
+    const scale = Math.min(winWidth / CANVAS_WIDTH, winHeight / CANVAS_HEIGHT, 1.0);
+
+    canvas.style.width = `${Math.floor(CANVAS_WIDTH * scale)}px`;
+    canvas.style.height = `${Math.floor(CANVAS_HEIGHT * scale)}px`;
+  }
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+
+  // === 描画関数 ===
+  function render(deltaTime) {
+    // 背景クリア
+    ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+    if (state.phase === 'TITLE') {
+      ctx.fillStyle = 'white';
+      ctx.font = '60px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('Cosmo Stretch', CANVAS_WIDTH/2, CANVAS_HEIGHT/2 - 50);
+      ctx.font = '30px sans-serif';
+      ctx.fillText('Click to Start', CANVAS_WIDTH/2, CANVAS_HEIGHT/2 + 50);
+    }
+    else if (state.phase === 'SELECT') {
+      drawSelectScreen();
+
+      // 図鑑ポップアップ描画
+      if (state.encyclopediaCheese) {
+        drawEncyclopedia();
+      }
+    }
+    else if (state.phase === 'STRETCH') {
+      drawBackground();
+      drawCheese();
+      drawHUD();
+    }
+    else if (state.phase === 'GAMEOVER') {
+      // 描画はSTRETCHのままオーバーレイ
+      drawBackground();
+
+      // 切れたボールとプレート（チーズの線は描画しない）
+      const cheese = state.selectedCheese;
+
+      // プレート
+      ctx.fillStyle = '#888';
+      ctx.beginPath();
+      ctx.ellipse(CANVAS_WIDTH / 2, PLATE_Y, 120, 20, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#666';
+      ctx.beginPath();
+      ctx.ellipse(CANVAS_WIDTH / 2, PLATE_Y + 10, 120, 20, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 飛んでいくボール
+      state.ballY -= 15 * state.timeScale; // ボールが上に飛んでいく演出
+
+      ctx.fillStyle = '#DDD';
+      ctx.beginPath();
+      ctx.arc(CANVAS_WIDTH / 2, state.ballY, 40, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = cheese.color;
+      ctx.beginPath();
+      ctx.arc(CANVAS_WIDTH / 2, state.ballY + 10, 25, 0, Math.PI * 2);
+      ctx.fill();
+
+      // パーティクルの描画
+      for (let p of breakParticles) {
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // ゲームオーバーオーバーレイ
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+      ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+      if (gameoverImg.complete && gameoverImg.naturalHeight !== 0) {
+        // 画像の描画（幅70%上限の等倍）
+        const imgScale = Math.min(1, (CANVAS_WIDTH * 0.7) / gameoverImg.width);
+        const drawWidth = gameoverImg.width * imgScale;
+        const drawHeight = gameoverImg.height * imgScale;
+        const drawX = (CANVAS_WIDTH - drawWidth) / 2;
+        const drawY = CANVAS_HEIGHT / 2 - drawHeight / 2 + 50;
+
+        ctx.drawImage(gameoverImg, drawX, drawY, drawWidth, drawHeight);
+
+        // テキスト表示
+        ctx.fillStyle = 'white';
+        ctx.textAlign = 'center';
+
+        ctx.font = 'bold 50px sans-serif';
+        ctx.fillText('実験失敗...', CANVAS_WIDTH / 2, drawY - 40);
+
+        ctx.font = '30px sans-serif';
+        let altText = formatAltitude(state.altitude);
+        ctx.fillText(`到達高度：${altText}`, CANVAS_WIDTH / 2, drawY + drawHeight + 50);
+
+        ctx.font = 'italic 20px sans-serif';
+        ctx.fillText('……ふき取るの、手伝って？', CANVAS_WIDTH / 2, drawY + drawHeight + 90);
+
+        // ボタン
+        ctx.fillStyle = '#FF5555';
+        ctx.fillRect(CANVAS_WIDTH / 2 - 120, CANVAS_HEIGHT - 120, 240, 60);
+        ctx.fillStyle = 'white';
+        ctx.font = '24px sans-serif';
+        ctx.fillText('[ もう一度挑戦 ]', CANVAS_WIDTH / 2, CANVAS_HEIGHT - 82);
+      } else {
+        // 画像未読み込み時のフォールバック
+        ctx.fillStyle = 'white';
+        ctx.font = '50px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('実験失敗...', CANVAS_WIDTH/2, CANVAS_HEIGHT/2 - 50);
+        ctx.font = '24px sans-serif';
+        ctx.fillText('[ もう一度挑戦 ]', CANVAS_WIDTH/2, CANVAS_HEIGHT/2 + 50);
+      }
+    }
+    else if (state.phase === 'UNLOCK') {
+      ctx.fillStyle = 'black';
+      ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+      const unlockedCheese = CHEESES.find(c => c.id === state.unlockQueue);
+
+      ctx.fillStyle = 'gold';
+      ctx.font = 'bold 40px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('🧀 New Cheese Unlocked!', CANVAS_WIDTH/2, CANVAS_HEIGHT/2 - 50);
+
+      if (unlockedCheese) {
+        // フェードイン演出
+        const progress = Math.min(1, (3000 - state.unlockTimer) / 1000); // 最初の1秒でフェードイン
+        ctx.globalAlpha = progress;
+        ctx.fillStyle = unlockedCheese.color;
+        ctx.font = '50px sans-serif';
+        ctx.fillText(unlockedCheese.name, CANVAS_WIDTH/2, CANVAS_HEIGHT/2 + 30);
+        ctx.globalAlpha = 1.0;
+      }
+    }
+  }
+
+  function drawSelectScreen() {
+    ctx.fillStyle = '#222';
+    ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+    ctx.fillStyle = 'white';
+    ctx.font = '40px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('Select Cheese', CANVAS_WIDTH / 2, 80);
+
+    const cardWidth = 500;
+    const cardHeight = 160;
+    const startX = (CANVAS_WIDTH - cardWidth) / 2;
+    let startY = 150;
+
+    for (let i = 0; i < CHEESES.length; i++) {
+      const cheese = CHEESES[i];
+      const isSelected = state.selectedCheese.id === cheese.id;
+
+      // カード背景
+      if (cheese.locked) {
+        ctx.fillStyle = '#444'; // グレーアウト
+      } else {
+        ctx.fillStyle = isSelected ? '#555' : '#333';
+      }
+
+      ctx.beginPath();
+      ctx.roundRect(startX, startY, cardWidth, cardHeight, 10);
+      ctx.fill();
+
+      if (isSelected) {
+        ctx.strokeStyle = '#FFD700';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+      }
+
+      // チーズの色アイコン
+      ctx.fillStyle = cheese.locked ? '#666' : cheese.color;
+      ctx.beginPath();
+      ctx.arc(startX + 60, startY + cardHeight / 2, 40, 0, Math.PI * 2);
+      ctx.fill();
+
+      // テキスト
+      ctx.textAlign = 'left';
+      if (cheese.locked) {
+        ctx.fillStyle = '#888';
+        ctx.font = 'bold 28px sans-serif';
+        ctx.fillText('？？？ (Locked)', startX + 120, startY + 50);
+
+        ctx.font = '18px sans-serif';
+        // 解放条件の表示
+        let reqText = '';
+        if (cheese.unlockAt) {
+          const reqCheese = CHEESES.find(c => c.id === cheese.unlockAt.cheese);
+          if (reqCheese && !reqCheese.locked) { // 前のチーズが解放されている場合のみ条件表示
+             const requiredAlt = formatAltitude(cheese.unlockAt.minStretch * altitudeScale[reqCheese.id]);
+             reqText = `条件：${reqCheese.name}で ${requiredAlt} 到達`;
+          } else {
+             reqText = '条件：？？？';
+          }
+        }
+        ctx.fillText(reqText, startX + 120, startY + 90);
+      } else {
+        ctx.fillStyle = 'white';
+        ctx.font = 'bold 28px sans-serif';
+        ctx.fillText(cheese.name, startX + 120, startY + 50);
+
+        ctx.fillStyle = '#CCC';
+        ctx.font = '18px sans-serif';
+        // ベスト記録の表示
+        const bestAlt = state.bestRecord[cheese.id] || 0;
+        ctx.fillText(`Best: ${formatAltitude(bestAlt)}`, startX + 120, startY + 90);
+
+        // 限界
+        let limitText = cheese.maxStretch > 10000 ? '∞' : formatAltitude(cheese.maxStretch * altitudeScale[cheese.id]);
+        ctx.fillText(`限界: ${limitText}`, startX + 120, startY + 120);
+      }
+
+      startY += cardHeight + 20;
+    }
+
+    // サウンドボタン
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.beginPath();
+    ctx.arc(CANVAS_WIDTH - 40, CANVAS_HEIGHT - 40, 25, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle = 'white';
+    ctx.font = '20px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(state.soundOn ? '🔊' : '🔇', CANVAS_WIDTH - 40, CANVAS_HEIGHT - 33);
+  }
+
+  function drawEncyclopedia() {
+    const ch = state.encyclopediaCheese;
+
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
+    ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+    const popW = 560;
+    const popH = 600;
+    const px = (CANVAS_WIDTH - popW) / 2;
+    const py = (CANVAS_HEIGHT - popH) / 2;
+
+    ctx.fillStyle = '#FFF';
+    ctx.roundRect(px, py, popW, popH, 15);
+    ctx.fill();
+
+    ctx.fillStyle = '#333';
+    ctx.textAlign = 'center';
+    ctx.font = 'bold 30px sans-serif';
+    let noStr = (CHEESES.indexOf(ch) + 1).toString().padStart(2, '0');
+
+    if (ch.locked) {
+      ctx.fillText(`📄 エントリーNo.${noStr}`, CANVAS_WIDTH/2, py + 50);
+      ctx.fillText('？？？', CANVAS_WIDTH/2, py + 100);
+      ctx.font = '20px sans-serif';
+      ctx.fillText('まだ解放されていません。', CANVAS_WIDTH/2, py + 200);
+    } else {
+      ctx.fillText(`📄 エントリーNo.${noStr}`, CANVAS_WIDTH/2, py + 50);
+      ctx.fillText(ch.name, CANVAS_WIDTH/2, py + 100);
+
+      ctx.textAlign = 'left';
+      ctx.font = 'bold 24px sans-serif';
+      ctx.fillText('【ゲーム内実績】', px + 30, py + 160);
+      ctx.font = '20px sans-serif';
+      let best = state.bestRecord[ch.id] || 0;
+      ctx.fillText(`  最高記録: ${formatAltitude(best)}`, px + 30, py + 195);
+
+      ctx.font = 'bold 24px sans-serif';
+      ctx.fillText('【現実のデータ】', px + 30, py + 260);
+      ctx.font = '20px sans-serif';
+
+      // テキスト折り返し処理
+      let lines = getLines(ctx, ch.description, popW - 60);
+      let lineY = py + 295;
+      for (let l of lines) {
+        ctx.fillText(l, px + 30, lineY);
+        lineY += 25;
+      }
+      ctx.fillText(`  現実の最大記録：${ch.realMaxCm}cm`, px + 30, lineY + 10);
+
+      ctx.font = 'bold 24px sans-serif';
+      ctx.fillText('【ゲームからのツッコミ】', px + 30, lineY + 60);
+      ctx.font = '20px sans-serif';
+      ctx.fillText('本作ではどこまでも伸びているが、', px + 30, lineY + 95);
+      ctx.fillText('現実でそんなに伸びたら奇跡である。', px + 30, lineY + 120);
+    }
+
+    if (!ch.locked) {
+      // プレイボタン（左側）
+      ctx.fillStyle = '#44FF44';
+      ctx.fillRect(px + popW/2 - 180, py + popH - 70, 160, 45);
+      ctx.fillStyle = '#333';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 20px sans-serif';
+      ctx.fillText('プレイ', px + popW/2 - 100, py + popH - 40);
+
+      // 閉じるボタン（右側）
+      ctx.fillStyle = '#FF5555';
+      ctx.fillRect(px + popW/2 + 20, py + popH - 70, 160, 45);
+      ctx.fillStyle = 'white';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 20px sans-serif';
+      ctx.fillText('閉じる', px + popW/2 + 100, py + popH - 40);
+    } else {
+      // 閉じるボタン（中央）
+      ctx.fillStyle = '#FF5555';
+      ctx.fillRect(px + popW/2 - 80, py + popH - 70, 160, 45);
+      ctx.fillStyle = 'white';
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 20px sans-serif';
+      ctx.fillText('閉じる', CANVAS_WIDTH/2, py + popH - 40);
+    }
+  }
+
+  function getLines(ctx, text, maxWidth) {
+    let words = text.split('');
+    let lines = [];
+    let currentLine = words[0];
+
+    for (let i = 1; i < words.length; i++) {
+        let word = words[i];
+        let width = ctx.measureText(currentLine + word).width;
+        if (width < maxWidth) {
+            currentLine += word;
+        } else {
+            lines.push(currentLine);
+            currentLine = word;
+        }
+    }
+    lines.push(currentLine);
+    return lines;
+  }
+
+  function drawBackground() {
+    // 高度の計算
+    const scale = altitudeScale[state.selectedCheese.id];
+    state.altitude = state.currentStretch * scale;
+
+    const altMeters = state.altitude; // (プロセスなどは1px=0.1m, mozzarellaは1px=1000m)
+
+    // 背景グラデーション (高度に応じて色を変える)
+    let topColor, bottomColor;
+    let bgOffsetY = state.currentStretch * 0.5; // パララックススクロール用のオフセット
+
+    if (altMeters < 5) {
+      // 食卓
+      topColor = '#FFF3E0';
+      bottomColor = '#FFCC80';
+    } else if (altMeters < 1000) {
+      // 屋外 (空色)
+      // 5m〜1000mの進行度(0~1)
+      const progress = (altMeters - 5) / 995;
+      topColor = interpolateColor('#87CEEB', '#1E90FF', progress);
+      bottomColor = interpolateColor('#FFF3E0', '#87CEEB', progress);
+    } else if (altMeters < 100000) {
+      // 大気圏上層 (濃い青)
+      const progress = (altMeters - 1000) / 99000;
+      topColor = interpolateColor('#1E90FF', '#000033', progress);
+      bottomColor = interpolateColor('#87CEEB', '#1E90FF', progress);
+    } else {
+      // 宇宙
+      topColor = '#000000';
+      bottomColor = '#000033';
+    }
+
+    const bgGrad = ctx.createLinearGradient(0, 0, 0, CANVAS_HEIGHT);
+    bgGrad.addColorStop(0, topColor);
+    bgGrad.addColorStop(1, bottomColor);
+
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+    // 追加の背景装飾描画（星や雲など）
+    if (altMeters >= 5 && altMeters < 100000) {
+      drawClouds(altMeters, bgOffsetY);
+    }
+    if (altMeters >= 50000) {
+      drawStars(altMeters, bgOffsetY);
+    }
+  }
+
+  // カラー補間ヘルパー
+  function interpolateColor(color1, color2, factor) {
+    const hexToRgb = hex => hex.match(/\w\w/g).map(x => parseInt(x, 16));
+    const c1 = hexToRgb(color1);
+    const c2 = hexToRgb(color2);
+    const result = c1.map((c, i) => Math.round(c + factor * (c2[i] - c)));
+    return `rgb(${result[0]}, ${result[1]}, ${result[2]})`;
+  }
+
+  // 雲の描画（擬似）
+  function drawClouds(altMeters, bgOffsetY) {
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
+    // 簡単な雲をいくつか描画（高度に応じて移動）
+    const cloudPositions = [
+      {x: 100, y: 300}, {x: 400, y: 150}, {x: 200, y: 600}, {x: 500, y: 800}
+    ];
+    for (let i = 0; i < cloudPositions.length; i++) {
+      let cy = (cloudPositions[i].y + bgOffsetY * (0.2 + i * 0.1)) % (CANVAS_HEIGHT + 200) - 100;
+      ctx.beginPath();
+      ctx.arc(cloudPositions[i].x, CANVAS_HEIGHT - cy, 60, 0, Math.PI * 2);
+      ctx.arc(cloudPositions[i].x + 40, CANVAS_HEIGHT - cy + 20, 50, 0, Math.PI * 2);
+      ctx.arc(cloudPositions[i].x - 40, CANVAS_HEIGHT - cy + 20, 50, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // 星の描画（擬似）
+  function drawStars(altMeters, bgOffsetY) {
+    ctx.fillStyle = 'white';
+    // 宇宙に近づくほど星を濃くする
+    let alpha = Math.min(1, (altMeters - 50000) / 50000);
+    ctx.globalAlpha = alpha;
+
+    // 固定シードの擬似乱数で星を配置
+    let seed = 12345;
+    const random = () => {
+      seed = (seed * 9301 + 49297) % 233280;
+      return seed / 233280;
+    };
+
+    for (let i = 0; i < 100; i++) {
+      let sx = random() * CANVAS_WIDTH;
+      let sy = random() * CANVAS_HEIGHT * 5; // 縦に長く配置
+      let size = random() * 2 + 1;
+
+      // 星も少しスクロールさせる
+      let finalY = (sy + bgOffsetY * 0.05) % CANVAS_HEIGHT;
+
+      ctx.beginPath();
+      ctx.arc(sx, CANVAS_HEIGHT - finalY, size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1.0;
+  }
+
+  function drawCheese() {
+    const cheese = state.selectedCheese;
+    const maxStretch = cheese.maxStretch;
+
+    // チーズの描画（プレートからボールへ）
+    const cheeseWidth = Math.max(4, 30 - (state.currentStretch / maxStretch) * 26);
+
+    // 引っ張り度合い（0〜1）
+    const stretchRatio = Math.min(1, state.currentStretch / maxStretch);
+
+    // 色の計算（90%以上で赤みがかる）
+    let drawColor = cheese.color;
+    if (stretchRatio >= 0.9) {
+      drawColor = '#FF8888'; // 赤みがかった色
+    }
+
+    // 光沢グラデーション（横方向）
+    const grad = ctx.createLinearGradient(
+      CANVAS_WIDTH / 2 - cheeseWidth / 2, 0,
+      CANVAS_WIDTH / 2 + cheeseWidth / 2, 0
+    );
+    grad.addColorStop(0, drawColor);
+    grad.addColorStop(0.5, '#FFFFFF');
+    grad.addColorStop(1, drawColor);
+
+    // 切れる直前の震え演出
+    let offsetX = 0;
+    if (cheese.breakVibration && stretchRatio >= 0.8) {
+      offsetX = (Math.random() - 0.5) * 10 * stretchRatio;
+    }
+
+    // チーズ本体（線）
+    ctx.lineWidth = cheeseWidth;
+    ctx.strokeStyle = grad;
+    ctx.lineCap = 'round';
+
+    ctx.beginPath();
+    ctx.moveTo(CANVAS_WIDTH / 2, PLATE_Y);
+    ctx.lineTo(CANVAS_WIDTH / 2 + offsetX, state.ballY);
+    ctx.stroke();
+
+    // プレートの描画
+    ctx.fillStyle = '#888';
+    ctx.beginPath();
+    ctx.ellipse(CANVAS_WIDTH / 2, PLATE_Y, 120, 20, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#666';
+    ctx.beginPath();
+    ctx.ellipse(CANVAS_WIDTH / 2, PLATE_Y + 10, 120, 20, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // ボールの描画
+    ctx.fillStyle = '#DDD';
+    ctx.beginPath();
+    ctx.arc(CANVAS_WIDTH / 2 + offsetX, state.ballY, 40, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = drawColor; // ボールの下部にチーズの色
+    ctx.beginPath();
+    ctx.arc(CANVAS_WIDTH / 2 + offsetX, state.ballY + 10, 25, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawHUD() {
+    const cheese = state.selectedCheese;
+
+    // === 左上：チーズ情報 ===
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+    ctx.roundRect(20, 20, 260, 80, 8);
+    ctx.fill();
+
+    ctx.fillStyle = 'white';
+    ctx.textAlign = 'left';
+    ctx.font = 'bold 20px sans-serif';
+    ctx.fillText(`[ 🧀 ${cheese.name} ]`, 30, 50);
+
+    ctx.font = '16px sans-serif';
+    let limitStr = cheese.maxStretch > 10000 ? '∞' : formatAltitude(cheese.maxStretch * altitudeScale[cheese.id]);
+    ctx.fillText(`  限界：${limitStr}`, 30, 80);
+
+    // === 右上：高度メーター ===
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+    ctx.roundRect(CANVAS_WIDTH - 280, 20, 260, 100, 8);
+    ctx.fill();
+
+    ctx.fillStyle = 'white';
+    ctx.font = 'bold 20px sans-serif';
+    ctx.fillText('[ 📏 到達高度 ]', CANVAS_WIDTH - 270, 50);
+
+    ctx.font = '24px "Courier New", monospace';
+    ctx.textAlign = 'right';
+    ctx.fillText(formatAltitude(state.altitude), CANVAS_WIDTH - 30, 80);
+
+    // 月到達計算（384,400km）
+    ctx.font = '14px sans-serif';
+    ctx.textAlign = 'left';
+    const moonDist = 384400 * 1000; // km -> m
+    if (state.altitude < moonDist) {
+      let remain = formatAltitude(moonDist - state.altitude);
+      ctx.fillText(`🌕 月まであと ${remain}`, CANVAS_WIDTH - 270, 105);
+    } else {
+      ctx.fillStyle = 'gold';
+      ctx.fillText(`🌕 月面到達！`, CANVAS_WIDTH - 270, 105);
+    }
+
+    // === 左端：伸び量ゲージ ===
+    const ratio = Math.min(1, state.currentStretch / cheese.maxStretch);
+    const gaugeX = 20;
+    const gaugeY = 150;
+    const gaugeW = 15;
+    const gaugeH = CANVAS_HEIGHT - 200;
+
+    // 枠
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.fillRect(gaugeX, gaugeY, gaugeW, gaugeH);
+
+    // 中身の色
+    let gaugeColor = '#44FF44';
+    if (ratio >= 0.95) {
+      // 点滅
+      gaugeColor = (Math.floor(Date.now() / 100) % 2 === 0) ? '#FF0000' : '#FFFFFF';
+    } else if (ratio >= 0.8) {
+      gaugeColor = '#FFFF44';
+    }
+
+    // ゲージ本体（下から上へ）
+    const fillH = gaugeH * ratio;
+    ctx.fillStyle = gaugeColor;
+    ctx.fillRect(gaugeX, gaugeY + gaugeH - fillH, gaugeW, fillH);
+
+    // サウンドボタン
+    ctx.fillStyle = 'rgba(0,0,0,0.5)';
+    ctx.beginPath();
+    ctx.arc(CANVAS_WIDTH - 40, CANVAS_HEIGHT - 40, 25, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle = 'white';
+    ctx.font = '20px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(state.soundOn ? '🔊' : '🔇', CANVAS_WIDTH - 40, CANVAS_HEIGHT - 33);
+  }
+
+  // === メインループ ===
+  function gameLoop(timestamp) {
+    if (!state.lastTime) state.lastTime = timestamp;
+    let deltaTime = timestamp - state.lastTime;
+    state.lastTime = timestamp;
+
+    // スローモーション等に対応するため
+    deltaTime *= state.timeScale;
+
+    // 更新処理
+    update(deltaTime);
+
+    // 描画処理
+    render(deltaTime);
+
+    requestAnimationFrame(gameLoop);
+  }
+
+  let breakParticles = [];
+
+  function update(deltaTime) {
+    // フェーズごとの更新処理
+    if (state.phase === 'STRETCH') {
+      // チーズが切れたか判定
+      const cheese = state.selectedCheese;
+      if (!state.isBreaking && state.currentStretch > cheese.maxStretch) {
+        state.isDragging = false;
+        triggerGameOver();
+      }
+    } else if (state.phase === 'GAMEOVER') {
+      // パーティクルの更新
+      for (let p of breakParticles) {
+        p.x += p.vx * deltaTime * 0.05;
+        p.y += p.vy * deltaTime * 0.05;
+        p.vy += 0.5 * deltaTime * 0.05; // 重力
+        p.life -= deltaTime;
+      }
+      breakParticles = breakParticles.filter(p => p.life > 0);
+    } else if (state.phase === 'UNLOCK') {
+      state.unlockTimer -= deltaTime;
+      if (state.unlockTimer <= 0) {
+        transitionTo('SELECT');
+      }
+    }
+  }
+
+  function triggerGameOver() {
+    state.isBreaking = true;
+    state.timeScale = 0.2; // スローモーション演出
+    stopStretchSound();
+
+    setTimeout(() => {
+      playBreakSound();
+
+      // パーティクル生成
+      const cheese = state.selectedCheese;
+      breakParticles = [];
+      for (let i = 0; i < 20; i++) {
+        breakParticles.push({
+          x: CANVAS_WIDTH / 2 + (Math.random() - 0.5) * 20,
+          y: state.ballY + (Math.random() - 0.5) * 40,
+          vx: (Math.random() - 0.5) * 10,
+          vy: (Math.random() - 0.5) * 10 - 5,
+          color: cheese.color,
+          size: Math.random() * 5 + 2,
+          life: 1000 + Math.random() * 500
+        });
+      }
+
+      // ベスト記録の更新
+      if (!state.bestRecord[cheese.id] || state.bestRecord[cheese.id] < state.altitude) {
+        state.bestRecord[cheese.id] = state.altitude;
+        saveProgress();
+      }
+
+      state.timeScale = 1.0;
+      transitionTo('GAMEOVER');
+    }, 500); // 実時間で0.5秒後
+  }
+
+  // === 状態遷移 ===
+  function transitionTo(newPhase) {
+    state.phase = newPhase;
+    if (newPhase === 'TITLE') {
+      // 初期化処理など
+    } else if (newPhase === 'STRETCH') {
+      state.currentStretch = 0;
+      state.altitude = 0;
+      state.ballY = BALL_START_Y;
+      state.isDragging = false;
+      state.isBreaking = false;
+      state.timeScale = 1.0;
+      state.encyclopediaCheese = null;
+    } else if (newPhase === 'UNLOCK') {
+      state.unlockTimer = 3000; // 3秒
+      playUnlockSound();
+    } else if (newPhase === 'SELECT') {
+      state.encyclopediaCheese = null;
+    }
+  }
+
+  function formatAltitude(alt) {
+    if (alt < 1000) return `${alt.toFixed(2)}m`;
+    return `${(alt / 1000).toFixed(2)}km`;
+  }
+
+  // === 入力処理 ===
+  function getCanvasY(e) {
+    const rect = canvas.getBoundingClientRect();
+    const clientY = e.touches && e.touches.length > 0 ? e.touches[0].clientY : e.clientY;
+    const scaleY = CANVAS_HEIGHT / rect.height;
+    return (clientY - rect.top) * scaleY;
+  }
+
+  function handlePointerDown(e) {
+    const rect = canvas.getBoundingClientRect();
+    const clientX = e.touches && e.touches.length > 0 ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches && e.touches.length > 0 ? e.touches[0].clientY : e.clientY;
+    const scaleX = CANVAS_WIDTH / rect.width;
+    const scaleY = CANVAS_HEIGHT / rect.height;
+    const cx = (clientX - rect.left) * scaleX;
+    const cy = (clientY - rect.top) * scaleY;
+
+    if (state.phase === 'TITLE') {
+      transitionTo('SELECT');
+    } else if (state.phase === 'SELECT') {
+      // どのチーズをクリックしたか判定
+      const cardWidth = 500;
+      const cardHeight = 160;
+      const startX = (CANVAS_WIDTH - cardWidth) / 2;
+      let startY = 150;
+
+      let clickedCheese = null;
+      for (let i = 0; i < CHEESES.length; i++) {
+        if (cx >= startX && cx <= startX + cardWidth &&
+            cy >= startY && cy <= startY + cardHeight) {
+          clickedCheese = CHEESES[i];
+          break;
+        }
+        startY += cardHeight + 20;
+      }
+
+      // サウンドボタン判定
+      if (Math.hypot(cx - (CANVAS_WIDTH - 40), cy - (CANVAS_HEIGHT - 40)) <= 25) {
+        state.soundOn = !state.soundOn;
+        if (state.soundOn) initAudio();
+        return;
+      }
+
+      if (state.encyclopediaCheese) {
+        // 図鑑の閉じるボタン
+        const popW = 560;
+        const popH = 600;
+        const px = (CANVAS_WIDTH - popW) / 2;
+        const py = (CANVAS_HEIGHT - popH) / 2;
+
+        if (state.encyclopediaCheese.locked) {
+          // 閉じるボタン（中央）
+          if (cx >= px + popW/2 - 80 && cx <= px + popW/2 + 80 &&
+              cy >= py + popH - 70 && cy <= py + popH - 25) {
+            state.encyclopediaCheese = null;
+          }
+        } else {
+          // 閉じるボタン（右側）
+          if (cx >= px + popW/2 + 20 && cx <= px + popW/2 + 180 &&
+              cy >= py + popH - 70 && cy <= py + popH - 25) {
+            state.encyclopediaCheese = null;
+          }
+          // プレイボタン（左側）
+          if (cx >= px + popW/2 - 180 && cx <= px + popW/2 - 20 &&
+              cy >= py + popH - 70 && cy <= py + popH - 25) {
+             state.selectedCheese = state.encyclopediaCheese;
+             transitionTo('STRETCH');
+          }
+        }
+      } else {
+        if (clickedCheese) {
+          // 図鑑を開く
+          state.encyclopediaCheese = clickedCheese;
+        }
+      }
+    } else if (state.phase === 'GAMEOVER') {
+      // もう一度挑戦ボタンの判定
+      if (cx >= CANVAS_WIDTH / 2 - 120 && cx <= CANVAS_WIDTH / 2 + 120 &&
+          cy >= CANVAS_HEIGHT - 120 && cy <= CANVAS_HEIGHT - 60) {
+        checkUnlock(); // 遷移前にアンロックをチェック
+        // アンロックがなければそのままSELECTへ
+        if (state.phase !== 'UNLOCK') {
+          transitionTo('SELECT');
+        }
+      } else {
+        // ボタン以外を押しても戻れるようにする（仕様外だが利便性のため）
+        checkUnlock();
+        if (state.phase !== 'UNLOCK') {
+          transitionTo('SELECT');
+        }
+      }
+    } else if (state.phase === 'STRETCH') {
+      // サウンドボタン判定
+      if (Math.hypot(cx - (CANVAS_WIDTH - 40), cy - (CANVAS_HEIGHT - 40)) <= 25) {
+        state.soundOn = !state.soundOn;
+        if (state.soundOn) initAudio();
+        return;
+      }
+
+      // ボール付近をタッチしたか判定
+      if (Math.abs(cy - state.ballY) < 60) {
+        initAudio();
+        state.isDragging = true;
+        state.lastMouseY = cy;
+        startStretchSound();
+      }
+    }
+  }
+
+  function handlePointerMove(e) {
+    if (state.phase === 'STRETCH' && state.isDragging && !state.isBreaking) {
+      if (e.cancelable) e.preventDefault(); // スクロール防止
+      const cy = getCanvasY(e);
+
+      const deltaY = state.lastMouseY - cy;
+      state.lastMouseY = cy;
+
+      // 上方向のみ移動可能
+      if (deltaY > 0) {
+        // 抵抗の計算（抵抗が高いほど動きにくくなる）
+        const resistance = state.selectedCheese.stretchResistance;
+        const addedStretch = deltaY * (1.0 - resistance * 0.8);
+
+        state.currentStretch += addedStretch;
+        state.ballY = BALL_START_Y - state.currentStretch;
+
+        const ratio = Math.min(1, state.currentStretch / state.selectedCheese.maxStretch);
+        updateStretchSound(ratio);
+      }
+    }
+  }
+
+  function handlePointerUp(e) {
+    if (state.phase === 'STRETCH' && state.isDragging && !state.isBreaking) {
+      state.isDragging = false;
+      stopStretchSound();
+      // 指を離した瞬間にちぎれてゲームオーバー
+      triggerGameOver();
+    }
+  }
+
+  window.addEventListener('mousedown', handlePointerDown);
+  window.addEventListener('mousemove', handlePointerMove, { passive: false });
+  window.addEventListener('mouseup', handlePointerUp);
+  window.addEventListener('mouseleave', handlePointerUp);
+
+  window.addEventListener('touchstart', handlePointerDown, { passive: false });
+  window.addEventListener('touchmove', handlePointerMove, { passive: false });
+  window.addEventListener('touchend', handlePointerUp);
+  window.addEventListener('touchcancel', handlePointerUp);
+
+  // セーブ・ロード・アンロック処理
+  function saveProgress() {
+    localStorage.setItem('cosmostretch_unlocks', JSON.stringify(state.unlockedIds));
+    localStorage.setItem('cosmostretch_records', JSON.stringify(state.bestRecord));
+  }
+
+  function loadProgress() {
+    try {
+      const unlocks = localStorage.getItem('cosmostretch_unlocks');
+      if (unlocks) state.unlockedIds = JSON.parse(unlocks);
+
+      const records = localStorage.getItem('cosmostretch_records');
+      if (records) state.bestRecord = JSON.parse(records);
+
+      // アンロック状態をCHEESES配列に反映
+      CHEESES.forEach(c => {
+        if (state.unlockedIds.includes(c.id)) {
+          c.locked = false;
+        }
+      });
+    } catch(e) {}
+  }
+
+  function checkUnlock() {
+    // 未解放のチーズについてアンロック条件を満たしたか判定
+    for (let c of CHEESES) {
+      if (c.locked && c.unlockAt) {
+        const reqCheeseId = c.unlockAt.cheese;
+        const reqMinStretch = c.unlockAt.minStretch;
+
+        // 判定は伸び量（px）とするが、仕様上保存しているベストレコードは「高度(alt)」
+        // そのため、対象チーズのベスト高度からpxに逆算して判定する
+        const scale = altitudeScale[reqCheeseId];
+        const bestAlt = state.bestRecord[reqCheeseId] || 0;
+        const bestStretchPx = bestAlt / scale;
+
+        if (bestStretchPx >= reqMinStretch) {
+          // 解放！
+          c.locked = false;
+          state.unlockedIds.push(c.id);
+          saveProgress();
+          state.unlockQueue = c.id; // 演出用にセット
+          transitionTo('UNLOCK');
+          return; // 一度に1つずつ解放する
+        }
+      }
+    }
+  }
+
+  // === 初期化 ===
+  function init() {
+    loadProgress();
+    // 起動
+    transitionTo('TITLE');
+    requestAnimationFrame(gameLoop);
+  }
+
+  // アセット読み込み(gameover.png)などは後で追加
+  const gameoverImg = new Image();
+  gameoverImg.src = 'gameover.png';
+
+  init();
+</script>
+
+</body>
+</html>
